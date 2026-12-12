@@ -282,6 +282,25 @@ bash deploy/build_release.sh 1.0v HEAD
 - `dist/netapp_automation-1.0v/`
 - `dist/netapp_automation-1.0v.tar.gz`
 
+## 로컬에서 바로 실행하기 (테스트용)
+
+PostgreSQL 없이 SQLite로 띄우는 실행 파일입니다. 처음 실행할 때만 패키지를 설치하고, 다음부터는 바로 서버가 뜹니다.
+
+- Windows: `run_local.bat` 더블클릭
+- Linux / macOS: `bash run_local.sh`
+
+동작 순서:
+
+1. `.venv`가 없으면 만듭니다. Python 3.10 이상이 없으면 [uv](https://docs.astral.sh/uv/)를 설치해 이 프로젝트 전용 Python 3.12를 받습니다.
+2. `requirements.txt`가 바뀌었거나 패키지가 없을 때만 `.venv`에 설치합니다.
+3. `_localdata/` 아래에 SQLite DB와 업로드 폴더를 만들고 서버를 띄운 뒤 브라우저를 엽니다.
+
+- 주소: http://localhost:8000 (사용 중이면 다음 빈 포트)
+- 관리자: `admin / admin1234`
+- 초기화: `_localdata` 폴더 삭제
+
+운영 배포는 기존처럼 `deploy/run.sh`(PostgreSQL)를 사용합니다.
+
 ## 1.2v 변경 사항 (성능)
 
 1.1.1v에서 로그 화면이 심하게 느려지던 문제를 정리한 버전입니다.
