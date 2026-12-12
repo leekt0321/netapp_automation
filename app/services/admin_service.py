@@ -22,7 +22,16 @@ def utc_now() -> datetime:
 
 def list_active_sessions(db: Session) -> list[dict]:
     now = utc_now()
-    sessions = db.query(UserSession).order_by(UserSession.last_seen_at.desc(), UserSession.id.desc()).all()
+    # Expired sessions were never purged, so this table (and this poll) kept growing.
+    expired_count = db.query(UserSession).filter(UserSession.expires_at <= now).delete(synchronize_session=False)
+    if expired_count:
+        db.commit()
+    sessions = (
+        db.query(UserSession)
+        .filter(UserSession.expires_at > now)
+        .order_by(UserSession.last_seen_at.desc(), UserSession.id.desc())
+        .all()
+    )
     user_ids = [session.user_id for session in sessions]
     users = {}
     if user_ids:

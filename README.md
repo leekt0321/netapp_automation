@@ -225,10 +225,11 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 - `POST /upload`
 - `GET /logs`
-- `GET /logs/{log_id}/raw`
+- `GET /logs/{log_id}/raw` (`offset`, `limit` 지정 시 줄 단위 페이징)
 - `GET /logs/{log_id}/download`
 - `DELETE /logs/{log_id}`
-- `GET /logs/{log_id}/summary`
+- `GET /logs/{log_id}/summary` (기본은 요약 개요만, `include_sections=true` 시 전체 섹션 포함)
+- `GET /logs/{log_id}/sections/{section_name}` (Shelf, Disk, FCP, Network Interface, Network Port, Volume, LUN, Snapmirror, Event log)
 - `POST /logs/{log_id}/special-notes`
 - `PUT /logs/{log_id}/manual-fields`
 
@@ -280,6 +281,20 @@ bash deploy/build_release.sh 1.0v HEAD
 
 - `dist/netapp_automation-1.0v/`
 - `dist/netapp_automation-1.0v.tar.gz`
+
+## 1.2v 변경 사항 (성능)
+
+1.1.1v에서 로그 화면이 심하게 느려지던 문제를 정리한 버전입니다.
+
+- 목록 정렬/검색/페이지 이동/메뉴 이동 때 선택된 원본 로그와 summary를 다시 받지 않습니다. 선택이 바뀌었을 때, 보고 있는 탭에 대해서만 요청합니다.
+- 이전 요청은 새 요청이 시작되면 취소되어 늦게 온 응답이 화면을 덮어쓰지 않습니다.
+- summary 상세 섹션은 탭을 열 때 해당 섹션만 받아옵니다 (`/logs/{id}/sections/{name}`).
+- 섹션 추출 로직을 한 번의 명령 블록 분할로 바꿔 6MB 로그 기준 약 2.4초 → 0.04초로 줄였습니다. 결과는 기존과 동일합니다.
+- 원본 로그는 3,000줄씩 나눠 표시하고 "더 보기"로 이어서 불러옵니다.
+- 업로드 처리를 이벤트 루프 밖(threadpool)에서 실행해 업로드 중에도 다른 요청과 서버 연결 확인이 멈추지 않습니다.
+- 인증 시 `last_seen_at` 갱신을 60초에 한 번으로 줄이고, 만료 세션을 정리합니다.
+- summary 섹션도 업로드/원본 보기와 같은 디코더를 사용해 UTF-16/CP949 로그에서 섹션이 비던 문제를 고쳤습니다.
+- 최신 FastAPI에서 `add_event_handler` 제거로 서버가 뜨지 않던 문제를 lifespan으로 수정했습니다.
 
 ## 현재 주의사항
 

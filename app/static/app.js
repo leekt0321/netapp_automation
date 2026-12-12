@@ -6,6 +6,7 @@ import {
   SERVER_HEARTBEAT_TIMEOUT_MS,
   SERVER_RECONNECT_BASE_MS,
   SERVER_RECONNECT_MAX_MS,
+  RAW_LOG_PAGE_LINES,
   STORAGE_KEYS,
   pageMeta,
 } from "/static/js/constants.js";
@@ -204,10 +205,24 @@ function setStatusText(targetEl, message, shouldAnnounce = true) {
   }
 }
 
+// Remember what each element was last rendered with instead of reading innerHTML back,
+// which serialized the whole subtree on every call (and almost never matched anyway).
+const lastRenderedMarkup = new WeakMap();
+
 function setMarkup(targetEl, markup) {
-  if (targetEl !== null && targetEl.innerHTML !== markup) {
-    targetEl.innerHTML = markup;
+  if (targetEl === null) {
+    return;
   }
+  const previous = lastRenderedMarkup.get(targetEl);
+  if (previous && previous.markup === markup && previous.firstChild === targetEl.firstChild && previous.childCount === targetEl.childNodes.length) {
+    return;
+  }
+  targetEl.innerHTML = markup;
+  lastRenderedMarkup.set(targetEl, {
+    markup,
+    firstChild: targetEl.firstChild,
+    childCount: targetEl.childNodes.length,
+  });
 }
 
 function updateSidebarUI() {
@@ -1185,7 +1200,16 @@ document.addEventListener("click", async (event) => {
   if (action === "storage-log-view") {
     storageState[storageKey].activeLogView = actionButton.dataset.logView === "summary" ? "summary" : "raw";
     renderStorageLogView(storageKey);
+    syncLogDetails(storageKey);
     syncHistoryState("push");
+    return;
+  }
+
+  if (action === "raw-load-more") {
+    const state = storageState[storageKey];
+    if (state.rawId !== null && state.loadedRawId === state.rawId && state.rawHasMore && state.pendingRawId === null) {
+      await loadRawLog(storageKey, state.rawId, { append: true });
+    }
     return;
   }
 
@@ -1653,6 +1677,7 @@ async function refreshCurrentData() {
   startRefreshProgress();
   announce("데이터를 새로고침하는 중입니다.");
   try {
+    resetLoadedLogDetails();
     await loadInitialData();
     const elapsed = performance.now() - startedAt;
     if (elapsed < 650) {
@@ -1930,7 +1955,7 @@ function startAdminRefresh() {
     return;
   }
   adminRefreshTimerId = window.setInterval(() => {
-    if (appShellEl.hidden || isAdmin() === false) {
+    if (appShellEl.hidden || document.hidden || isAdmin() === false) {
       return;
     }
     Promise.all([loadActiveSessions(), loadDeletionRequests()]).catch((error) => {
@@ -2274,18 +2299,92 @@ function renderStoragePage(storageKey) {
   renderLogListPage(storageKey, "raw", visibleLogs, state.rawId);
   renderLogListPage(storageKey, "summary", visibleLogs, state.summaryId);
 
+  // Rendering the list must not re-download the selected log. Details are fetched by
+  // syncLogDetails() only when the selection changes and the panel is actually visible.
   if (state.rawId !== null) {
-    loadRawLog(storageKey, state.rawId);
+    if (state.loadedRawId === state.rawId) {
+      setDetailEmptyState(view.rawDetailPageEl, false);
+      toggleLogDetailPage(storageKey, "raw", true);
+    }
   } else {
     renderRawEmptyState(storageKey, "왼쪽 목록에서 원본 로그를 선택하세요.");
     toggleLogDetailPage(storageKey, "raw", false);
   }
 
   if (state.summaryId !== null) {
-    loadSummary(storageKey, state.summaryId);
+    if (state.loadedSummaryId === state.summaryId) {
+      setDetailEmptyState(view.summaryDetailPageEl, false);
+      toggleLogDetailPage(storageKey, "summary", true);
+    }
   } else {
     renderSummaryEmptyState(storageKey, "왼쪽 목록에서 summary를 선택하세요.");
     toggleLogDetailPage(storageKey, "summary", false);
+  }
+
+  syncLogDetails(storageKey);
+}
+
+function syncLogDetails(storageKey) {
+  if (currentPage !== storageKey) {
+    return;
+  }
+  const state = storageState[storageKey];
+  if (state.activeView !== "logs") {
+    return;
+  }
+  if (state.activeLogView === "raw") {
+    if (state.rawId !== null && state.loadedRawId !== state.rawId && state.pendingRawId !== state.rawId) {
+      loadRawLog(storageKey, state.rawId);
+    }
+    return;
+  }
+  if (state.summaryId !== null && state.loadedSummaryId !== state.summaryId && state.pendingSummaryId !== state.summaryId) {
+    loadSummary(storageKey, state.summaryId);
+  }
+}
+
+const detailRequestControllers = new Map();
+
+function beginDetailRequest(storageKey, kind) {
+  abortDetailRequest(storageKey, kind);
+  const controller = new AbortController();
+  detailRequestControllers.set(storageKey + ":" + kind, controller);
+  return controller;
+}
+
+function finishDetailRequest(storageKey, kind, controller) {
+  const key = storageKey + ":" + kind;
+  if (detailRequestControllers.get(key) === controller) {
+    detailRequestControllers.delete(key);
+  }
+}
+
+function abortDetailRequest(storageKey, kind) {
+  const key = storageKey + ":" + kind;
+  const controller = detailRequestControllers.get(key);
+  if (controller) {
+    controller.abort();
+    detailRequestControllers.delete(key);
+  }
+}
+
+async function fetchDetailJson(url, controller) {
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    const payload = await response.json();
+    return { aborted: false, response, payload };
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return { aborted: true, response: null, payload: null };
+    }
+    return { aborted: false, response: { ok: false }, payload: { detail: "" } };
+  }
+}
+
+function resetLoadedLogDetails() {
+  for (const storageKey of STORAGE_KEYS) {
+    storageState[storageKey].loadedRawId = null;
+    storageState[storageKey].loadedSummaryId = null;
   }
 }
 
@@ -2419,6 +2518,12 @@ function setDetailEmptyState(detailPageEl, empty) {
 
 function renderRawEmptyState(storageKey, message) {
   const view = storageViews[storageKey];
+  const state = storageState[storageKey];
+  abortDetailRequest(storageKey, "raw");
+  state.loadedRawId = null;
+  state.pendingRawId = null;
+  state.rawHasMore = false;
+  updateRawLoadMoreButton(storageKey);
   setDetailEmptyState(view.rawDetailPageEl, true);
   view.rawNameEl.textContent = "원본 로그 미리보기";
   view.rawMetaEl.textContent = message;
@@ -2428,6 +2533,11 @@ function renderRawEmptyState(storageKey, message) {
 function renderSummaryEmptyState(storageKey, message) {
   const view = storageViews[storageKey];
   const state = storageState[storageKey];
+  abortDetailRequest(storageKey, "summary");
+  abortDetailRequest(storageKey, "section");
+  state.loadedSummaryId = null;
+  state.pendingSummaryId = null;
+  state.pendingSectionKey = null;
   setDetailEmptyState(view.summaryDetailPageEl, true);
   view.summaryNameEl.textContent = "요약 로그 미리보기";
   view.summaryMetaEl.textContent = message;
@@ -2439,51 +2549,177 @@ function renderSummaryEmptyState(storageKey, message) {
   renderSummarySectionView(storageKey);
 }
 
-async function loadRawLog(storageKey, logId) {
+async function loadRawLog(storageKey, logId, options = {}) {
   const view = storageViews[storageKey];
-  const response = await fetch("/logs/" + logId + "/raw");
-  const payload = await response.json();
+  const state = storageState[storageKey];
+  const append = options.append === true && state.loadedRawId === logId;
+  const offset = append ? state.rawNextOffset : 0;
+  const controller = beginDetailRequest(storageKey, "raw");
+  state.pendingRawId = logId;
+  if (append === false) {
+    view.rawMetaEl.textContent = "원본 로그를 불러오는 중입니다.";
+  }
+  updateRawLoadMoreButton(storageKey, true);
+
+  const { aborted, response, payload } = await fetchDetailJson(
+    "/logs/" + logId + "/raw?offset=" + offset + "&limit=" + RAW_LOG_PAGE_LINES,
+    controller,
+  );
+  if (aborted) {
+    return;
+  }
+  finishDetailRequest(storageKey, "raw", controller);
+  state.pendingRawId = null;
+  if (state.rawId !== logId) {
+    updateRawLoadMoreButton(storageKey);
+    return;
+  }
 
   if (response.ok === false) {
-    renderRawEmptyState(storageKey, payload.detail || "원본 로그를 불러오지 못했습니다.");
+    const detail = payload.detail || "원본 로그를 불러오지 못했습니다.";
+    renderRawEmptyState(storageKey, detail);
     toggleLogDetailPage(storageKey, "raw", false);
-    setMarkup(view.rawListEl, "<div class='empty'>" + escapeHtml(payload.detail || "원본 로그를 불러오지 못했습니다.") + "</div>");
+    setMarkup(view.rawListEl, "<div class='empty'>" + escapeHtml(detail) + "</div>");
     return;
   }
 
   setDetailEmptyState(view.rawDetailPageEl, false);
   toggleLogDetailPage(storageKey, "raw", true);
   view.rawNameEl.textContent = payload.filename;
-  view.rawMetaEl.textContent = "상태: " + payload.status + " / 저장 위치: " + toStorageLabel(payload.storage_name) + " > " + (payload.site_name || "사이트 미지정") + " / 크기: " + formatBytes(payload.size);
-  view.rawContentEl.textContent = payload.raw_text || "";
-  view.rawContentEl.scrollTop = 0;
-  view.rawContentEl.scrollLeft = 0;
+  if (append) {
+    view.rawContentEl.append(payload.raw_text || "");
+  } else {
+    view.rawContentEl.textContent = payload.raw_text || "";
+    view.rawContentEl.scrollTop = 0;
+    view.rawContentEl.scrollLeft = 0;
+  }
+  const totalLines = Number(payload.total_lines) || 0;
+  const shownLines = (Number(payload.offset) || 0) + (Number(payload.line_count) || 0);
+  state.loadedRawId = logId;
+  state.rawNextOffset = shownLines;
+  state.rawHasMore = payload.has_more === true;
+  const lineText = state.rawHasMore
+    ? " / " + shownLines.toLocaleString("ko-KR") + "줄 표시 중 (전체 " + totalLines.toLocaleString("ko-KR") + "줄)"
+    : " / 전체 " + totalLines.toLocaleString("ko-KR") + "줄";
+  view.rawMetaEl.textContent = "상태: " + payload.status + " / 저장 위치: " + toStorageLabel(payload.storage_name) + " > " + (payload.site_name || "사이트 미지정") + " / 크기: " + formatBytes(payload.size) + lineText;
+  updateRawLoadMoreButton(storageKey);
+}
+
+function getRawLoadMoreButton(storageKey) {
+  const view = storageViews[storageKey];
+  if (view.rawLoadMoreButtonEl instanceof HTMLButtonElement) {
+    return view.rawLoadMoreButtonEl;
+  }
+  if (!(view.rawContentEl instanceof HTMLElement)) {
+    return null;
+  }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary raw-load-more";
+  button.dataset.action = "raw-load-more";
+  button.dataset.storage = storageKey;
+  button.hidden = true;
+  view.rawContentEl.insertAdjacentElement("afterend", button);
+  view.rawLoadMoreButtonEl = button;
+  return button;
+}
+
+function updateRawLoadMoreButton(storageKey, loading = false) {
+  const state = storageState[storageKey];
+  const button = getRawLoadMoreButton(storageKey);
+  if (button === null) {
+    return;
+  }
+  const visible = state.loadedRawId !== null && state.rawHasMore === true;
+  button.hidden = visible === false;
+  button.disabled = loading;
+  button.textContent = loading ? "불러오는 중..." : "다음 " + RAW_LOG_PAGE_LINES.toLocaleString("ko-KR") + "줄 더 보기";
 }
 
 async function loadSummary(storageKey, logId) {
   const view = storageViews[storageKey];
-  const response = await fetch("/logs/" + logId + "/summary");
-  const payload = await response.json();
+  const state = storageState[storageKey];
+  const controller = beginDetailRequest(storageKey, "summary");
+  state.pendingSummaryId = logId;
+  if (state.loadedSummaryId !== logId) {
+    abortDetailRequest(storageKey, "section");
+    state.pendingSectionKey = null;
+    view.summaryMetaEl.textContent = "summary를 불러오는 중입니다.";
+  }
 
-  if (response.ok === false) {
-    renderSummaryEmptyState(storageKey, payload.detail || "summary를 불러오지 못했습니다.");
-    toggleLogDetailPage(storageKey, "summary", false);
-    setMarkup(view.summaryListEl, "<div class='empty'>" + escapeHtml(payload.detail || "summary를 불러오지 못했습니다.") + "</div>");
+  const { aborted, response, payload } = await fetchDetailJson("/logs/" + logId + "/summary", controller);
+  if (aborted) {
+    return;
+  }
+  finishDetailRequest(storageKey, "summary", controller);
+  state.pendingSummaryId = null;
+  if (state.summaryId !== logId) {
     return;
   }
 
+  if (response.ok === false) {
+    const detail = payload.detail || "summary를 불러오지 못했습니다.";
+    renderSummaryEmptyState(storageKey, detail);
+    toggleLogDetailPage(storageKey, "summary", false);
+    setMarkup(view.summaryListEl, "<div class='empty'>" + escapeHtml(detail) + "</div>");
+    return;
+  }
+
+  // Keep section texts already fetched for this log (e.g. after saving manual fields).
+  const keptSections = state.loadedSummaryId === logId ? state.currentSummarySections || {} : {};
   setDetailEmptyState(view.summaryDetailPageEl, false);
   toggleLogDetailPage(storageKey, "summary", true);
   view.summaryNameEl.textContent = payload.summary_filename;
   view.summaryMetaEl.textContent = payload.filename + " / " + toStorageLabel(payload.storage_name) + " > " + (payload.site_name || "사이트 미지정");
   setMarkup(view.summaryGridEl, renderSummaryFieldsMarkup(payload.summary || {}));
   view.summaryRawEl.textContent = payload.raw_text || "";
-  storageState[storageKey].currentSummarySections = payload.section_contents || {};
-  storageState[storageKey].currentSpecialNotes = (payload.section_contents && payload.section_contents["특이사항"]) || [];
-  storageState[storageKey].currentManualFields = payload.manual_fields || createEmptyManualFields();
-  storageState[storageKey].specialNoteDraft = "";
-  storageState[storageKey].specialNoteSourceId = "";
+  state.loadedSummaryId = logId;
+  state.currentSummarySections = Object.assign({}, keptSections, payload.section_contents || {});
+  state.currentSpecialNotes = (payload.section_contents && payload.section_contents["특이사항"]) || [];
+  state.currentManualFields = payload.manual_fields || createEmptyManualFields();
+  state.specialNoteDraft = "";
+  state.specialNoteSourceId = "";
   renderSummarySectionView(storageKey);
+}
+
+async function ensureSummarySection(storageKey, sectionName) {
+  const view = storageViews[storageKey];
+  const state = storageState[storageKey];
+  const logId = state.loadedSummaryId;
+  if (logId === null) {
+    return;
+  }
+  const requestKey = logId + ":" + sectionName;
+  if (state.pendingSectionKey === requestKey) {
+    return;
+  }
+  const controller = beginDetailRequest(storageKey, "section");
+  state.pendingSectionKey = requestKey;
+
+  const { aborted, response, payload } = await fetchDetailJson(
+    "/logs/" + logId + "/sections/" + encodeURIComponent(sectionName),
+    controller,
+  );
+  if (aborted) {
+    return;
+  }
+  finishDetailRequest(storageKey, "section", controller);
+  state.pendingSectionKey = null;
+  if (state.loadedSummaryId !== logId) {
+    return;
+  }
+
+  if (response.ok === false) {
+    if (state.activeSummarySection === sectionName && view.summarySectionMessageEl !== null) {
+      view.summarySectionMessageEl.textContent = payload.detail || sectionName + " 내용을 불러오지 못했습니다.";
+    }
+    return;
+  }
+
+  state.currentSummarySections = Object.assign({}, state.currentSummarySections, { [sectionName]: payload.content });
+  if (state.activeSummarySection === sectionName) {
+    renderSummarySectionView(storageKey);
+  }
 }
 
 function renderSummaryFieldsMarkup(summary) {
@@ -2553,6 +2789,7 @@ function renderSummarySectionView(storageKey) {
   }
   if (activeSection !== "overview") {
     const sectionContents = storageState[storageKey].currentSummarySections || {};
+    const sectionLoaded = activeSection === "특이사항" || Object.prototype.hasOwnProperty.call(sectionContents, activeSection);
     let sectionText = sectionContents[activeSection] || "";
     let useHtmlRender = false;
 
@@ -2580,6 +2817,9 @@ function renderSummarySectionView(storageKey) {
     view.summarySectionTitleEl.textContent = activeSection;
     if (activeSection === "특이사항") {
       setMarkup(view.summarySectionMessageEl, renderSpecialNotesMarkup(storageKey));
+    } else if (sectionLoaded === false) {
+      view.summarySectionMessageEl.textContent = activeSection + " 내용을 불러오는 중입니다.";
+      ensureSummarySection(storageKey, activeSection);
     } else if (useHtmlRender) {
       setMarkup(view.summarySectionMessageEl, renderEventLogEntriesMarkup(sectionText));
     } else {

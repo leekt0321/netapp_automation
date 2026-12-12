@@ -1,4 +1,5 @@
 import logging
+from contextlib import asynccontextmanager
 from time import perf_counter
 
 from fastapi import FastAPI, Request
@@ -21,7 +22,13 @@ request_logger = logging.getLogger("storage_ai.http")
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title=settings.app_name)
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI):
+        on_startup(app_instance)
+        yield
+
+    # `add_event_handler` was removed in recent FastAPI releases that requirements.txt still allows.
+    app = FastAPI(title=settings.app_name, lifespan=lifespan)
 
     @app.middleware("http")
     async def log_requests(request: Request, call_next):
@@ -69,5 +76,4 @@ def create_app() -> FastAPI:
     app.include_router(log_router)
     app.include_router(site_router)
     app.include_router(board_router)
-    app.add_event_handler("startup", lambda: on_startup(app))
     return app

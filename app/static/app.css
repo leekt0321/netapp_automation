@@ -2260,3 +2260,8 @@ body.modal-open {
     min-height: 48px;
   }
 }
+
+.raw-load-more {
+  display: block;
+  margin: 12px auto 0;
+}

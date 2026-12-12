@@ -1,5 +1,5 @@
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 
 SUMMARY_FIELDS = (
@@ -328,150 +328,202 @@ def _extract_command_block(text: str, command: str) -> str:
     return match.group(1) if match else ""
 
 
-def extract_matching_command_blocks(text: str, command_pattern: str) -> List[str]:
-    pattern = re.compile(
-        rf"(^[^\n]*::[^\n]*?>[^\n]*?(?:{command_pattern})\s*$)(.*?)(?=^[^\n]*::[^\n]*?>|\Z)",
-        re.MULTILINE | re.DOTALL | re.IGNORECASE,
-    )
+_PROMPT_LINE_PATTERN = re.compile(r"[^\n]*::[^\n]*?>")
+_COMMAND_LINE_PATTERN_CACHE: Dict[str, "re.Pattern[str]"] = {}
+
+
+def split_command_blocks(text: str) -> List[Tuple[str, str]]:
+    """Split a CLI capture into (command_line, output) pairs in a single pass.
+
+    A prompt line is any line containing ``::`` followed by ``>``. Each block
+    runs from a prompt line up to (not including) the next prompt line, which is
+    the same boundary rule the per-pattern regex scan used before.
+    """
+    blocks: List[Tuple[str, str]] = []
+    current_command = None
+    current_lines: List[str] = []
+    for line in text.split("\n"):
+        if _PROMPT_LINE_PATTERN.match(line):
+            if current_command is not None:
+                blocks.append((current_command, "\n".join(current_lines)))
+            current_command = line
+            current_lines = []
+        elif current_command is not None:
+            current_lines.append(line)
+    if current_command is not None:
+        blocks.append((current_command, "\n".join(current_lines)))
+    return blocks
+
+
+def _command_line_pattern(command_pattern: str) -> "re.Pattern[str]":
+    compiled = _COMMAND_LINE_PATTERN_CACHE.get(command_pattern)
+    if compiled is None:
+        compiled = re.compile(
+            rf"^[^\n]*::[^\n]*?>[^\n]*?(?:{command_pattern})\s*$",
+            re.IGNORECASE,
+        )
+        _COMMAND_LINE_PATTERN_CACHE[command_pattern] = compiled
+    return compiled
+
+
+def _matching_blocks_from_split(command_blocks: List[Tuple[str, str]], command_pattern: str) -> List[str]:
+    pattern = _command_line_pattern(command_pattern)
     blocks: List[str] = []
-
-    for match in pattern.finditer(text):
-        command_line = match.group(1).rstrip()
-        command_output = match.group(2).strip("\n")
-        combined = command_line if not command_output.strip() else f"{command_line}\n{command_output.strip()}"
+    for command_line, output in command_blocks:
+        if not pattern.match(command_line):
+            continue
+        command_line = command_line.rstrip()
+        command_output = output.strip()
+        combined = command_line if not command_output else f"{command_line}\n{command_output}"
         blocks.append(combined)
-
     return _dedupe_non_empty_blocks(blocks)
 
 
-def extract_section_text_from_patterns(text: str, command_patterns: List[str]) -> str:
-    command_blocks: List[str] = []
+def extract_matching_command_blocks(text: str, command_pattern: str) -> List[str]:
+    return _matching_blocks_from_split(split_command_blocks(text), command_pattern)
+
+
+def section_text_from_split(command_blocks: List[Tuple[str, str]], command_patterns: List[str]) -> str:
+    collected: List[str] = []
     for command_pattern in command_patterns:
-        command_blocks.extend(extract_matching_command_blocks(text, command_pattern))
-    return "\n\n".join(_dedupe_non_empty_blocks(command_blocks))
+        collected.extend(_matching_blocks_from_split(command_blocks, command_pattern))
+    return "\n\n".join(_dedupe_non_empty_blocks(collected))
+
+
+def extract_section_text_from_patterns(text: str, command_patterns: List[str]) -> str:
+    return section_text_from_split(split_command_blocks(text), command_patterns)
+
+
+DISK_SECTION_PATTERNS = [
+    r"disk show\s+-broken",
+    r"disk show\s+-fields\b[^\r\n]*",
+    r"disk show",
+]
 
 
 def extract_disk_section_text(text: str) -> str:
-    return extract_section_text_from_patterns(
-        text,
-        [
-            r"disk show\s+-broken",
-            r"disk show\s+-fields\b[^\r\n]*",
-            r"disk show",
-        ],
-    )
+    return extract_section_text_from_patterns(text, DISK_SECTION_PATTERNS)
+
+
+SHELF_SECTION_PATTERNS = [
+    r"storage shelf show\s+-fields\b[^\r\n]*",
+    r"storage shelf show",
+    r"run\s+-node\s+\S+\s+sasadmin\s+shelf",
+    r"run\s+-node\s+\S+\s+sasadmin\s+expander_map",
+]
 
 
 def extract_shelf_section_text(text: str) -> str:
-    return extract_section_text_from_patterns(
-        text,
-        [
-            r"storage shelf show\s+-fields\b[^\r\n]*",
-            r"storage shelf show",
-            r"run\s+-node\s+\S+\s+sasadmin\s+shelf",
-            r"run\s+-node\s+\S+\s+sasadmin\s+expander_map",
-        ],
-    )
+    return extract_section_text_from_patterns(text, SHELF_SECTION_PATTERNS)
+
+
+FCP_SECTION_PATTERNS = [
+    r"vserver fcp show",
+    r"fcp adapter show\s+-fields\b[^\r\n]*",
+    r"fcp adapter show",
+    r"fcp initiator show",
+]
 
 
 def extract_fcp_section_text(text: str) -> str:
-    return extract_section_text_from_patterns(
-        text,
-        [
-            r"vserver fcp show",
-            r"fcp adapter show\s+-fields\b[^\r\n]*",
-            r"fcp adapter show",
-            r"fcp initiator show",
-        ],
-    )
+    return extract_section_text_from_patterns(text, FCP_SECTION_PATTERNS)
+
+
+NETWORK_INTERFACE_SECTION_PATTERNS = [
+    r"net int failover-groups show",
+    r"net int show\s+-fields\b[^\r\n]*",
+    r"net int show\s+-instance",
+    r"net int show",
+    r"network interface show",
+    r"net interface show",
+    r"network int show",
+    r"broadcast-domain show",
+]
 
 
 def extract_network_interface_section_text(text: str) -> str:
-    return extract_section_text_from_patterns(
-        text,
-        [
-            r"net int failover-groups show",
-            r"net int show\s+-fields\b[^\r\n]*",
-            r"net int show\s+-instance",
-            r"net int show",
-            r"network interface show",
-            r"net interface show",
-            r"network int show",
-            r"broadcast-domain show",
-        ],
-    )
+    return extract_section_text_from_patterns(text, NETWORK_INTERFACE_SECTION_PATTERNS)
+
+
+NETWORK_PORT_SECTION_PATTERNS = [
+    r"net port show\s+-fields\b[^\r\n]*",
+    r"net port show\s+-instance",
+    r"net port show",
+    r"network port show",
+]
 
 
 def extract_network_port_section_text(text: str) -> str:
-    return extract_section_text_from_patterns(
-        text,
-        [
-            r"net port show\s+-fields\b[^\r\n]*",
-            r"net port show\s+-instance",
-            r"net port show",
-            r"network port show",
-        ],
-    )
+    return extract_section_text_from_patterns(text, NETWORK_PORT_SECTION_PATTERNS)
+
+
+VOLUME_SECTION_PATTERNS = [
+    r"vol show\s+-fields\b[^\r\n]*",
+    r"vol show",
+    r"df -V -g -x",
+    r"df -V -g",
+    r"df -A -g -x",
+    r"df -A -g",
+    r"df -i",
+]
 
 
 def extract_volume_section_text(text: str) -> str:
-    return extract_section_text_from_patterns(
-        text,
-        [
-            r"vol show\s+-fields\b[^\r\n]*",
-            r"vol show",
-            r"df -V -g -x",
-            r"df -V -g",
-            r"df -A -g -x",
-            r"df -A -g",
-            r"df -i",
-        ],
-    )
+    return extract_section_text_from_patterns(text, VOLUME_SECTION_PATTERNS)
+
+
+LUN_SECTION_PATTERNS = [
+    r"lun show\s+-fields\b[^\r\n]*",
+    r"lun show",
+    r"igroup show\s+-fields\b[^\r\n]*",
+    r"igroup show",
+    r"lun -m -g\s+[^\r\n]*",
+]
 
 
 def extract_lun_section_text(text: str) -> str:
-    return extract_section_text_from_patterns(
-        text,
-        [
-            r"lun show\s+-fields\b[^\r\n]*",
-            r"lun show",
-            r"igroup show\s+-fields\b[^\r\n]*",
-            r"igroup show",
-            r"lun -m -g\s+[^\r\n]*",
-        ],
-    )
+    return extract_section_text_from_patterns(text, LUN_SECTION_PATTERNS)
+
+
+SNAPMIRROR_SECTION_PATTERNS = [
+    r"snapmirror show-history",
+    r"snapmirror show-h",
+    r"snapmirror show\s+-fields\b[^\r\n]*",
+    r"snapmirror show\s+-instance",
+    r"snapmirror list-destination[s]?",
+    r"snapmirror show",
+    r"snapmirror\b[^\r\n]*",
+    r"cluster peer show",
+    r"vserver peer show",
+]
 
 
 def extract_snapmirror_section_text(text: str) -> str:
-    return extract_section_text_from_patterns(
-        text,
-        [
-            r"snapmirror show-history",
-            r"snapmirror show-h",
-            r"snapmirror show\s+-fields\b[^\r\n]*",
-            r"snapmirror show\s+-instance",
-            r"snapmirror list-destination[s]?",
-            r"snapmirror show",
-            r"snapmirror\b[^\r\n]*",
-            r"cluster peer show",
-            r"vserver peer show",
-        ],
-    )
+    return extract_section_text_from_patterns(text, SNAPMIRROR_SECTION_PATTERNS)
+
+
+EVENT_LOG_SECTION_PATTERNS = [
+    r"alert show",
+    r"event log show\s+-severity\b[^\r\n]*",
+    r"event log show",
+]
 
 
 def extract_event_log_section_text(text: str) -> str:
-    return extract_section_text_from_patterns(
-        text,
-        [
-            r"alert show",
-            r"event log show\s+-severity\b[^\r\n]*",
-            r"event log show",
-        ],
-    )
+    return extract_section_text_from_patterns(text, EVENT_LOG_SECTION_PATTERNS)
 
 
-def extract_event_log_section_contents(text: str) -> Dict[str, str]:
-    all_text = extract_event_log_section_text(text)
+_EVENT_LINE_PATTERN = re.compile(
+    r"^(\d{1,2}/\d{1,2}/\d{4})\s+(\d{1,2}:\d{2}:\d{2})\s+(\S+)\s+(ALERT|ERROR|EMERGENCY)\s+(.+)$",
+    re.IGNORECASE,
+)
+
+
+def extract_event_log_section_contents(text: str) -> Dict[str, Any]:
+    return event_log_contents_from_text(extract_event_log_section_text(text))
+
+
+def event_log_contents_from_text(all_text: str) -> Dict[str, Any]:
     severity_map = {
         "all": all_text,
         "alert": {"categories": []},
@@ -489,11 +541,7 @@ def extract_event_log_section_contents(text: str) -> Dict[str, str]:
         normalized = line.strip()
         if not normalized:
             continue
-        match = re.match(
-            r"^(\d{1,2}/\d{1,2}/\d{4})\s+(\d{1,2}:\d{2}:\d{2})\s+(\S+)\s+(ALERT|ERROR|EMERGENCY)\s+(.+)$",
-            normalized,
-            re.IGNORECASE,
-        )
+        match = _EVENT_LINE_PATTERN.match(normalized)
         if not match:
             continue
 
@@ -761,3 +809,30 @@ def parse_netapp_log(text: str) -> Dict[str, Any]:
 def format_summary_text(summary: Dict[str, Any]) -> str:
     lines = [f"{field}: {summary.get(field, '')}" for field in SUMMARY_FIELDS]
     return "\n".join(lines) + "\n"
+
+
+SUMMARY_SECTION_PATTERNS = (
+    ("Shelf", SHELF_SECTION_PATTERNS),
+    ("Disk", DISK_SECTION_PATTERNS),
+    ("FCP", FCP_SECTION_PATTERNS),
+    ("Network Interface", NETWORK_INTERFACE_SECTION_PATTERNS),
+    ("Network Port", NETWORK_PORT_SECTION_PATTERNS),
+    ("Volume", VOLUME_SECTION_PATTERNS),
+    ("LUN", LUN_SECTION_PATTERNS),
+    ("Snapmirror", SNAPMIRROR_SECTION_PATTERNS),
+)
+EVENT_LOG_SECTION_NAME = "Event log"
+LOG_SECTION_NAMES = tuple(name for name, _ in SUMMARY_SECTION_PATTERNS) + (EVENT_LOG_SECTION_NAME,)
+
+
+def build_section_contents(text: str) -> Dict[str, Any]:
+    """Extract every summary detail section with a single split of the log text."""
+    command_blocks = split_command_blocks(text)
+    contents: Dict[str, Any] = {
+        name: section_text_from_split(command_blocks, patterns)
+        for name, patterns in SUMMARY_SECTION_PATTERNS
+    }
+    contents[EVENT_LOG_SECTION_NAME] = event_log_contents_from_text(
+        section_text_from_split(command_blocks, EVENT_LOG_SECTION_PATTERNS)
+    )
+    return contents
