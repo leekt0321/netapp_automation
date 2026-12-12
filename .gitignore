@@ -9,3 +9,4 @@ uploads/*
 upload/*
 var/db/*
 !.gitkeep
+_localdata/

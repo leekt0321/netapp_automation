@@ -20,6 +20,7 @@ export const ALLOWED_UPLOAD_EXTENSIONS = [".log", ".txt"];
 export const SERVER_HEARTBEAT_TIMEOUT_MS = 15000;
 export const SERVER_RECONNECT_BASE_MS = 1000;
 export const SERVER_RECONNECT_MAX_MS = 10000;
+export const RAW_LOG_PAGE_LINES = 3000;
 
 export const pageMeta = {
   dashboard: {

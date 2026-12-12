@@ -1,5 +1,6 @@
 import json
 import logging
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
@@ -15,18 +16,17 @@ from app.core.paths import INVALID_FILENAME_CHARS, UPLOAD_DIR
 from app.config import settings
 from app.models import StorageSite, UploadedLog
 from app.parser_netapp import (
+    EVENT_LOG_SECTION_NAME,
+    EVENT_LOG_SECTION_PATTERNS,
+    LOG_SECTION_NAMES,
+    SUMMARY_SECTION_PATTERNS,
+    build_section_contents,
     decode_text_content,
-    extract_disk_section_text,
-    extract_event_log_section_contents,
-    extract_fcp_section_text,
-    extract_lun_section_text,
-    extract_network_interface_section_text,
-    extract_network_port_section_text,
-    extract_shelf_section_text,
-    extract_snapmirror_section_text,
-    extract_volume_section_text,
+    event_log_contents_from_text,
     format_summary_text,
     parse_netapp_log,
+    section_text_from_split,
+    split_command_blocks,
 )
 from app.schemas.payloads import ManualFieldsPayload, SpecialNotePayload
 from app.services.site_service import get_validated_site, validate_storage_name
@@ -227,18 +227,22 @@ def resolve_save_names(upload_files: List[UploadFile], save_name: str, save_name
     return [resolve_save_name(file) for file in upload_files]
 
 
-async def upload_log(file: UploadFile, save_name: str, storage_name: str, site: StorageSite, manual_fields: dict[str, str], db: Session) -> dict:
+def upload_log(file: UploadFile, save_name: str, storage_name: str, site: StorageSite, manual_fields: dict[str, str], db: Session) -> dict:
     requested_name = resolve_save_name(file, save_name)
     saved_name = get_unique_filename(requested_name)
     saved_path = UPLOAD_DIR / saved_name
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="빈 파일은 업로드할 수 없습니다.")
     summary_path: Optional[Path] = None
 
-    try:
-        saved_path.write_bytes(content)
+    # Stream the upload to disk instead of buffering it through the event loop.
+    file.file.seek(0)
+    with saved_path.open("wb") as target:
+        shutil.copyfileobj(file.file, target, length=1024 * 1024)
+    if saved_path.stat().st_size == 0:
+        cleanup_generated_files(saved_path)
+        raise HTTPException(status_code=400, detail="빈 파일은 업로드할 수 없습니다.")
+    content = saved_path.read_bytes()
 
+    try:
         text_content = decode_text_content(content)
         summary = parse_netapp_log(text_content)
         summary_path = write_summary_file(saved_name, summary)
@@ -313,7 +317,7 @@ async def upload_log(file: UploadFile, save_name: str, storage_name: str, site: 
     }
 
 
-async def upload_logs(files, file, save_name, save_names, storage_name, site_id, manual_fields_json, db: Session) -> dict:
+def upload_logs(files, file, save_name, save_names, storage_name, site_id, manual_fields_json, db: Session) -> dict:
     upload_files = []
     seen_upload_file_ids = set()
     for current in [*(files or []), file]:
@@ -334,7 +338,7 @@ async def upload_logs(files, file, save_name, save_names, storage_name, site_id,
 
     items = []
     for current_file, resolved_name in zip(upload_files, resolved_names):
-        items.append(await upload_log(current_file, resolved_name, validated_storage_name, validated_site, manual_fields, db))
+        items.append(upload_log(current_file, resolved_name, validated_storage_name, validated_site, manual_fields, db))
     latest_item = items[-1]
     return {
         "count": len(items),
@@ -372,7 +376,7 @@ def list_logs(storage_name: Optional[str], site_id: Optional[int], db: Session) 
     ]
 
 
-def get_raw_log(log_id: int, db: Session) -> dict:
+def get_raw_log(log_id: int, db: Session, offset: int = 0, limit: Optional[int] = None) -> dict:
     row = db.query(UploadedLog, StorageSite.name.label("site_name")).outerjoin(StorageSite, UploadedLog.site_id == StorageSite.id).filter(UploadedLog.id == log_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="업로드 파일을 찾을 수 없습니다.")
@@ -381,7 +385,8 @@ def get_raw_log(log_id: int, db: Session) -> dict:
     if not raw_path.exists():
         logger.warning("raw_log_missing_file log_id=%s path=%s", log.id, raw_path)
         raise HTTPException(status_code=404, detail="원본 로그 파일을 찾을 수 없습니다.")
-    return {
+    raw_text = decode_text_content(raw_path.read_bytes())
+    payload = {
         "id": log.id,
         "filename": log.filename,
         "stored_path": log.stored_path,
@@ -390,8 +395,26 @@ def get_raw_log(log_id: int, db: Session) -> dict:
         "storage_name": log.storage_name,
         "site_id": log.site_id,
         "site_name": row[1],
-        "raw_text": decode_text_content(raw_path.read_bytes()),
     }
+    if limit is None and offset <= 0:
+        payload["raw_text"] = raw_text
+        return payload
+
+    # Line-based paging so the browser never has to render a multi-MB <pre> at once.
+    lines = raw_text.splitlines(keepends=True)
+    total_lines = len(lines)
+    start = max(0, offset)
+    end = total_lines if limit is None else min(total_lines, start + max(1, limit))
+    payload.update(
+        {
+            "raw_text": "".join(lines[start:end]),
+            "offset": start,
+            "line_count": end - start,
+            "total_lines": total_lines,
+            "has_more": end < total_lines,
+        }
+    )
+    return payload
 
 
 def download_log(log_id: int, db: Session) -> FileResponse:
@@ -441,7 +464,16 @@ def delete_log(log_id: int, db: Session) -> dict:
     }
 
 
-def get_log_summary(log_id: int, db: Session) -> dict:
+def read_log_text(log: UploadedLog) -> str:
+    raw_path = Path(log.stored_path)
+    if not raw_path.exists():
+        logger.warning("summary_raw_missing_file log_id=%s path=%s", log.id, raw_path)
+        raise HTTPException(status_code=404, detail="원본 로그 파일을 찾을 수 없습니다.")
+    # Same decoder as upload/raw view so UTF-16 / CP949 captures produce sections too.
+    return decode_text_content(raw_path.read_bytes())
+
+
+def get_log_summary(log_id: int, db: Session, include_sections: bool = False) -> dict:
     row = db.query(UploadedLog, StorageSite.name.label("site_name")).outerjoin(StorageSite, UploadedLog.site_id == StorageSite.id).filter(UploadedLog.id == log_id).first()
     if not row:
         raise HTTPException(status_code=404, detail="업로드 파일을 찾을 수 없습니다.")
@@ -452,7 +484,6 @@ def get_log_summary(log_id: int, db: Session) -> dict:
         logger.warning("summary_log_missing_file log_id=%s path=%s", log.id, summary_path)
     raw_text = read_summary_text(summary_path)
     display_raw_text = raw_text.replace("cluster_name:", "hostname:")
-    original_raw_text = Path(log.stored_path).read_text(encoding="utf-8", errors="replace")
     summary = {}
     for line in raw_text.splitlines():
         if ":" not in line:
@@ -461,18 +492,14 @@ def get_log_summary(log_id: int, db: Session) -> dict:
         normalized_key = "hostname" if key.strip() == "cluster_name" else key.strip()
         summary[normalized_key] = value.strip()
     manual_fields = parse_manual_fields_json(log.manual_fields_json)
-    section_contents = {
-        "Shelf": extract_shelf_section_text(original_raw_text),
-        "Disk": extract_disk_section_text(original_raw_text),
-        "FCP": extract_fcp_section_text(original_raw_text),
-        "Network Interface": extract_network_interface_section_text(original_raw_text),
-        "Network Port": extract_network_port_section_text(original_raw_text),
-        "Volume": extract_volume_section_text(original_raw_text),
-        "LUN": extract_lun_section_text(original_raw_text),
-        "Snapmirror": extract_snapmirror_section_text(original_raw_text),
-        "Event log": extract_event_log_section_contents(original_raw_text),
-        "특이사항": parse_special_notes_json(log.note),
-    }
+    special_notes = parse_special_notes_json(log.note)
+    # Detail sections are large (often bigger than the raw log), so by default they are
+    # fetched one at a time from /logs/{id}/sections/{name} when the user opens a tab.
+    if include_sections:
+        section_contents = build_section_contents(read_log_text(log))
+    else:
+        section_contents = {}
+    section_contents["특이사항"] = special_notes
     return {
         "id": log.id,
         "filename": log.filename,
@@ -485,8 +512,24 @@ def get_log_summary(log_id: int, db: Session) -> dict:
         "parsed_summary": summary,
         "manual_fields": manual_fields,
         "raw_text": display_raw_text,
+        "section_names": list(LOG_SECTION_NAMES),
         "section_contents": section_contents,
     }
+
+
+def get_log_section(log_id: int, section_name: str, db: Session) -> dict:
+    if section_name not in LOG_SECTION_NAMES:
+        raise HTTPException(status_code=404, detail="알 수 없는 summary 섹션입니다.")
+    log = db.query(UploadedLog).filter(UploadedLog.id == log_id).first()
+    if not log:
+        raise HTTPException(status_code=404, detail="업로드 파일을 찾을 수 없습니다.")
+    command_blocks = split_command_blocks(read_log_text(log))
+    if section_name == EVENT_LOG_SECTION_NAME:
+        content = event_log_contents_from_text(section_text_from_split(command_blocks, EVENT_LOG_SECTION_PATTERNS))
+    else:
+        patterns = dict(SUMMARY_SECTION_PATTERNS)[section_name]
+        content = section_text_from_split(command_blocks, patterns)
+    return {"id": log.id, "name": section_name, "content": content}
 
 
 def add_log_special_note(log_id: int, payload: SpecialNotePayload, db: Session) -> dict:

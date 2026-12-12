@@ -4,6 +4,13 @@ export function createStorageState(storageKeys, createEmptyManualFields) {
     storageState[storageKey] = {
       rawId: null,
       summaryId: null,
+      loadedRawId: null,
+      loadedSummaryId: null,
+      pendingRawId: null,
+      pendingSummaryId: null,
+      pendingSectionKey: null,
+      rawNextOffset: 0,
+      rawHasMore: false,
       activeSiteId: null,
       activeView: "sites",
       activeLogView: "raw",

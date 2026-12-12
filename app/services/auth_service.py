@@ -14,6 +14,8 @@ from app.schemas.payloads import ChangePasswordPayload, DeleteUserPayload, Login
 
 
 SESSION_DURATION_HOURS = 12
+# Only persist last_seen_at this often; writing it on every request turned each API call into a DB write.
+SESSION_TOUCH_INTERVAL = timedelta(seconds=60)
 
 
 def utc_now() -> datetime:
@@ -88,8 +90,12 @@ def get_current_user_optional(
         db.commit()
         return None
 
-    session.last_seen_at = now
-    db.commit()
+    last_seen_at = session.last_seen_at
+    if last_seen_at is not None and last_seen_at.tzinfo is None:
+        last_seen_at = last_seen_at.replace(tzinfo=timezone.utc)
+    if last_seen_at is None or now - last_seen_at >= SESSION_TOUCH_INTERVAL:
+        session.last_seen_at = now
+        db.commit()
     return user
 
 
