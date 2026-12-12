@@ -60,3 +60,19 @@ def test_build_section_contents_matches_individual_extractors():
     assert contents["Event log"] == parser.extract_event_log_section_contents(text)
     assert "1.0.1  broken" in contents["Disk"]
     assert set(contents) == set(parser.LOG_SECTION_NAMES)
+
+
+def test_volume_count_ignores_entries_footer():
+    from app.parser_netapp import extract_volume_count
+
+    text = (
+        "c1::> vol show\n"
+        "Vserver   Volume       Aggregate    State      Type       Size  Available Used%\n"
+        "--------- ------------ ------------ ---------- ---- ---------- ---------- -----\n"
+        "svm1      vol1         aggr1        online     RW        100GB      50GB   50%\n"
+        "svm1      vol2         aggr1        online     RW        100GB      50GB   50%\n"
+        "svm1      svm1_root    aggr1        online     RW          1GB       1GB    5%\n"
+        "3 entries were displayed.\n"
+        "4/1/2026 10:00:00 c1-01 ERROR  wafl.vol.full: x\n"
+    )
+    assert extract_volume_count(text) == 2

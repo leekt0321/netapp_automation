@@ -737,7 +737,14 @@ def extract_volume_count(text: str) -> int:
         if not in_table:
             continue
 
-        if set(line) == {"-"}:
+        if set(line) <= {"-", " "}:
+            # Column separator such as "--------- ------------ ...".
+            continue
+
+        if re.match(r"^\d+\s+entries were displayed\.$", line):
+            # Table footer, not a volume row.
+            if count:
+                break
             continue
 
         parts = raw_line.split()
